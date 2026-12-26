@@ -26,6 +26,7 @@ import asyncio
 import json
 import os
 import shutil
+import tempfile
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,29 @@ logger = structlog.get_logger()
 _MAX_IMAGE_BYTES = int(os.environ.get("PAPERBANANA_MAX_IMAGE_BYTES", 3_750_000))
 
 
+def _resolve_safe_path(raw_path: str) -> Path:
+    """Resolve *raw_path* and enforce containment within allowed roots (CWE-22)."""
+    if "\x00" in raw_path:
+        raise ValueError("Null byte not allowed in path.")
+    resolved = Path(raw_path).expanduser().resolve(strict=False)
+    if os.environ.get("PAPERBANANA_ALLOW_UNRESTRICTED_PATHS") == "1":
+        return resolved
+    allowed_roots = [Path.cwd().resolve(), Path(tempfile.gettempdir()).resolve()]
+    custom_root = os.environ.get("PAPERBANANA_ALLOWED_ROOT")
+    if custom_root:
+        allowed_roots.append(Path(custom_root).expanduser().resolve())
+    for root in allowed_roots:
+        try:
+            if resolved.is_relative_to(root):
+                return resolved
+        except ValueError:
+            continue
+    raise ValueError(
+        f"Path '{raw_path}' escapes allowed roots. Set PAPERBANANA_ALLOWED_ROOT "
+        "to explicitly permit another directory."
+    )
+
+
 def _compress_for_api(image_path: str) -> tuple[str, str]:
     """Return *(effective_path, format)* for an image that fits the API limit.
 
@@ -66,7 +90,9 @@ def _compress_for_api(image_path: str) -> tuple[str, str]:
     Raises ``ValueError`` if the image cannot be compressed below the limit
     after all quality and resize attempts.
     """
-    raw_size = Path(image_path).stat().st_size
+    safe_path = _resolve_safe_path(image_path)
+    image_path = str(safe_path)
+    raw_size = safe_path.stat().st_size
     mime = detect_image_mime_type(image_path)
     fmt = mime.split("/")[1]  # e.g. "png", "jpeg"
 
@@ -913,8 +939,8 @@ async def batch_diagrams(
 
     def _run() -> dict:
         return run_methodology_batch(
-            manifest_path=Path(manifest_path),
-            output_dir=Path(output_dir),
+            manifest_path=_resolve_safe_path(manifest_path).resolve(),
+            output_dir=_resolve_safe_path(output_dir).resolve(),
             config=config,
             vlm_provider=vlm_provider,
             vlm_model=vlm_model,
